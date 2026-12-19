@@ -137,6 +137,47 @@ var ENVIRONMENT_IS_SHELL = !ENVIRONMENT_IS_WEB && !ENVIRONMENT_IS_NODE && !ENVIR
       F.cacheBytes -= v0.byteLength;
     }
   };
+  // boot pack (Module.uewBootPack: data/boot.txt lists spans of game files, data/boot.bin holds their bytes): the small
+  // scattered reads a game makes before its first frame. Read through blocks, each would download a whole 1 MB block:
+  // Leo's Fortune reads the header of every entry of its 850 MB pak at startup, 2.5 MB in 4,700 reads that touched
+  // 770 blocks, so the page downloaded nearly the whole game before its first frame
+  const S = F.spans = new Map;
+  // file id -> spans { off, end, buf } sorted by off
+  const span = (id, off, len) => {
+    const L = S.get(id);
+    if (!L) return null;
+    let lo = 0, hi = L.length - 1;
+    while (lo <= hi) {
+      const m = (lo + hi) >> 1;
+      if (L[m].off <= off) lo = m + 1; else hi = m - 1;
+    }
+    const s = hi >= 0 ? L[hi] : null;
+    return s && off + len <= s.end ? s : null;
+  };
+  const fromSpan = (s, off, len, dst) => {
+    HEAPU8.set(s.buf.subarray(off - s.off, off - s.off + len), dst >>> 0);
+    return len;
+  };
+  const loadPack = () => Promise.all([ fetch(F.base + "boot.txt"), fetch(F.base + "boot.bin") ]).then(async ([t, b]) => {
+    if (!t.ok || !b.ok) return;
+    const text = await t.text(), bin = new Uint8Array(await b.arrayBuffer());
+    let n = 0;
+    for (const line of text.split(/\r?\n/)) {
+      if (!line) continue;
+      const [path, off, len, pos] = line.split("\t");
+      const f = F.byPath.get(norm(path));
+      if (!f || +pos + +len > bin.length) continue;
+      const L = S.get(f.id) || (S.set(f.id, []), S.get(f.id));
+      L.push({
+        off: +off,
+        end: +off + +len,
+        buf: bin.subarray(+pos, +pos + +len)
+      });
+      n++;
+    }
+    for (const L of S.values()) L.sort((a, b) => a.off - b.off);
+    F.packed = n;
+  }).catch(e => err(`[files] boot pack: ${e.message}`));
   const name = (id, part) => part ? `${id}.${part}` : `${id}`;
   const url = (id, part) => F.base + name(id, part);
   // bytes [from, to) of one part (all of it when from is null): over HTTP, or from the page itself in a single-file build
@@ -410,7 +451,7 @@ var ENVIRONMENT_IS_SHELL = !ENVIRONMENT_IS_WEB && !ENVIRONMENT_IS_NODE && !ENVIR
     } catch (e) {}
   };
   F.boot = () => {
-    T.key = "uewBoot:" + location.pathname + ":" + F.files.length + ":" + F.files.reduce((a, f) => (a + f.size) % 1e15, 0);
+    T.key = "uewBoot:" + location.pathname + ":" + F.files.length + ":" + F.files.reduce((a, f) => (a + f.size) % 1e15, 0) + (S.size ? ":pack" : "");
     let saved = "";
     try {
       saved = localStorage.getItem(T.key) || "";
@@ -438,6 +479,8 @@ var ENVIRONMENT_IS_SHELL = !ENVIRONMENT_IS_WEB && !ENVIRONMENT_IS_NODE && !ENVIR
   };
   F.readCached = (id, off, len, dst) => {
     if (!len) return 0;
+    const sp = S.size && span(id, off, len);
+    if (sp) return fromSpan(sp, off, len, dst);
     const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + len - 1) / BLOCK), bufs = [];
     for (let b = b0; b <= b1; b++) {
       const v = get(key(id, b));
@@ -451,6 +494,7 @@ var ENVIRONMENT_IS_SHELL = !ENVIRONMENT_IS_WEB && !ENVIRONMENT_IS_NODE && !ENVIR
   // non-blocking form for green threads: start the downloads, poll ready() (true once every block is in, or one failed)
   F.failed = new Set;
   F.start = (id, off, len) => {
+    if (S.size && span(id, off, len)) return;
     const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + len - 1) / BLOCK);
     // a miss in a big file (pak reads hop around): the blocks after it usually follow soon, fetch them in the same request
     const last = Math.floor((F.files[id].size - 1) / BLOCK);
@@ -459,6 +503,7 @@ var ENVIRONMENT_IS_SHELL = !ENVIRONMENT_IS_WEB && !ENVIRONMENT_IS_NODE && !ENVIR
     ahead(id, off, len);
   };
   F.ready = (id, off, len) => {
+    if (S.size && span(id, off, len)) return 1;
     const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + len - 1) / BLOCK);
     for (let b = b0; b <= b1; b++) {
       const k = key(id, b);
@@ -474,6 +519,8 @@ var ENVIRONMENT_IS_SHELL = !ENVIRONMENT_IS_WEB && !ENVIRONMENT_IS_NODE && !ENVIR
     return [ `boot plan ${T.plan.length} runs, at ${T.pos}, ${T.q.length} ahead, recorded ${T.order.length} blocks (${T.rec ? "still recording" : "saved"})`, `${F.requests} requests, ${(F.fetchMs / F.requests).toFixed(1)} ms each on average, up to ${F.maxInflight} at once` ].concat([ ...(F.per || []) ].sort((x, y) => y[1].bytes - x[1].bytes).slice(0, 15).map(([id, e]) => `${(e.bytes / 1048576).toFixed(0)} MB in ${e.n} (${e.uniq.size} distinct blocks of ${Math.ceil(F.files[id].size / BLOCK)}) ${paths.get(id)}`)).join("\n");
   };
   F.read = async (id, off, len, dst) => {
+    const sp = S.size && span(id, off, len);
+    if (sp) return fromSpan(sp, off, len, dst);
     const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + len - 1) / BLOCK), want = [];
     for (let b = b0; b <= b1; b++) want.push(block(id, b));
     touch(id, b0, b1);
@@ -487,10 +534,12 @@ var ENVIRONMENT_IS_SHELL = !ENVIRONMENT_IS_WEB && !ENVIRONMENT_IS_NODE && !ENVIR
   };
   // the index (and the boot plan's downloads) start now, alongside the wasm download and compile
   const index = (E ? Promise.resolve(E.index) : fetch(F.base + "index.txt").then(r => r.ok ? r.text() : null)).then(t => {
-    if (t) {
-      F.load(t);
-      F.boot();
-    } else err("[files] no data/index.txt, game files unavailable");
+    if (!t) {
+      err("[files] no data/index.txt, game files unavailable");
+      return;
+    }
+    F.load(t);
+    return (Module.uewBootPack && !E ? loadPack() : Promise.resolve()).then(() => F.boot());
   }).catch(e => err(`[files] ${e.message}`));
   Module.preRun = [].concat(Module.preRun || []);
   Module.preRun.push(() => {
