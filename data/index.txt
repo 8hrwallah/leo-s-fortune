@@ -1,4 +1,4 @@
-uewasm-files 1 16777216
+uewasm-files 1 1048576
 851018907	130862022820000000	0	/game/data/pak0.pak
 7	130862022820000000	0	/game/datapath.txt
 7117312	130862022820000000	1	/game/Leos_fortune.exe
