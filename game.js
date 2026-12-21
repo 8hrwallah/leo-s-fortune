@@ -4250,7 +4250,7 @@ var UTF8ToString_cache = {};
   ptr >>>= 0;
   // Only cache full string reads (when maxBytesToRead is omitted).
   // We use `== null` here since its shorter than `=== undefined`
-  var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 1462380;
+  var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 1462396;
   if (useCache) {
     var rtn = UTF8ToString_cache[ptr];
     if (rtn != null) {
@@ -6762,6 +6762,129 @@ function _uew_vpx_take(id, y, ys, u, us, v, vs) {
   }
 }
 
+function _uew_webp_drop(id) {
+  if (Module.uewWebp) Module.uewWebp.jobs.delete(id);
+}
+
+function _uew_webp_info(id, wp, hp) {
+  wp >>>= 0;
+  hp >>>= 0;
+  const j = Module.uewWebp.jobs.get(id);
+  HEAP32[wp / 4 >>> 0] = j ? j.w | 0 : 0;
+  HEAP32[hp / 4 >>> 0] = j ? j.h | 0 : 0;
+}
+
+function _uew_webp_poll(id) {
+  const j = Module.uewWebp && Module.uewWebp.jobs.get(id);
+  return j ? j.state : -1;
+}
+
+function _uew_webp_start(ptr, size) {
+  ptr >>>= 0;
+  if (typeof ImageDecoder === "undefined") return 0;
+  const W = Module.uewWebp || (Module.uewWebp = {
+    n: 0,
+    jobs: new Map
+  });
+  if (W.broken) return 0;
+  const id = ++W.n, job = {
+    state: 0
+  };
+  W.jobs.set(id, job);
+  const data = HEAPU8.slice(ptr, ptr + size);
+  ((async () => {
+    let dec, frame;
+    try {
+      dec = new ImageDecoder({
+        data,
+        type: "image/webp",
+        premultiplyAlpha: "none",
+        colorSpaceConversion: "none"
+      });
+      frame = (await dec.decode({
+        frameIndex: 0
+      })).image;
+      const w = frame.displayWidth, h = frame.displayHeight, f = frame.format, buf = new Uint8Array(w * h * 4);
+      const layout = [ {
+        offset: 0,
+        stride: w * 4
+      } ];
+      if (f === "RGBA" || f === "RGBX" || f === "BGRA" || f === "BGRX") {
+        await frame.copyTo(buf, {
+          layout,
+          rect: {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h
+          }
+        });
+        if (f[0] === "B") for (let i = 0; i < buf.length; i += 4) {
+          const r = buf[i];
+          buf[i] = buf[i + 2];
+          buf[i + 2] = r;
+        }
+        if (f[3] === "X") for (let i = 3; i < buf.length; i += 4) buf[i] = 255;
+      } else {
+        // other layouts (YUV): the browser converts on copy
+        await frame.copyTo(buf, {
+          layout,
+          format: "RGBA",
+          colorSpace: "srgb",
+          rect: {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h
+          }
+        });
+      }
+      job.w = w;
+      job.h = h;
+      job.buf = buf;
+      job.state = 1;
+    } catch (e) {
+      job.state = -1;
+      if (!W.said) {
+        W.said = 1;
+        console.log("[webp] browser decoder failed (" + e.message + "); the game decodes it");
+      }
+      W.fails = (W.fails || 0) + 1;
+      if (W.fails > 8) W.broken = true;
+    } finally {
+      if (frame) frame.close();
+      if (dec) dec.close();
+      if (Module.uewWake) Module.uewWake();
+    }
+  }))();
+  return id;
+}
+
+function _uew_webp_take(id, dst, stride, rgb) {
+  id >>>= 0;
+  const W = Module.uewWebp, j = W && W.jobs.get(id);
+  if (!j || j.state !== 1) return -1;
+  W.jobs.delete(id);
+  const {w, h, buf} = j, row = w * 4;
+  if (!rgb) {
+    if (stride === row) HEAPU8.set(buf, dst >>> 0); else for (let y = 0; y < h; y++) HEAPU8.set(buf.subarray(y * row, y * row + row), dst + y * stride >>> 0);
+  } else {
+    for (let y = 0; y < h; y++) {
+      let o = dst + y * stride, i = y * row;
+      for (let x = 0; x < w; x++, i += 4) {
+        HEAPU8[o++ >>> 0] = buf[i];
+        HEAPU8[o++ >>> 0] = buf[i + 1];
+        HEAPU8[o++ >>> 0] = buf[i + 2];
+      }
+    }
+  }
+  if (!W.logged) {
+    W.logged = 1;
+    console.log("[webp] textures decoded by the browser");
+  }
+  return 1;
+}
+
 function _uewg_begin_pass(jsonPtr) {
   jsonPtr >>>= 0;
   const g = Module.uewg;
@@ -9044,11 +9167,13 @@ function _uewg_view_create(jsonPtr) {
 }
 
 function _web_canvas_h() {
+  if (Module.uewScreen) return Module.uewScreen[1];
   const c = Module.canvas || (typeof document !== "undefined" && document.getElementById("canvas"));
   return c ? c.height : 720;
 }
 
 function _web_canvas_w() {
+  if (Module.uewScreen) return Module.uewScreen[0];
   const c = Module.canvas || (typeof document !== "undefined" && document.getElementById("canvas"));
   return c ? c.width : 1280;
 }
@@ -9238,6 +9363,19 @@ function _web_next_event(out) {
 function _web_trace_filter() {
   const s = (typeof window !== "undefined" && window.uewTraceOnly) || "";
   return stringToNewUTF8(s ? "," + s + "," : "");
+}
+
+function _web_view_size(w, h) {
+  const c = Module.canvas;
+  if (!Module.uewFollowGameSize || !c || w < 64 || h < 64 || w > 8192 || h > 8192) return 0;
+  if (!Module.uewScreen) Module.uewScreen = [ c.width, c.height ];
+  if (c.width !== w || c.height !== h) {
+    c.width = w;
+    c.height = h;
+    c.style.aspectRatio = `${w} / ${h}`;
+    if (Module.uewFit) Module.uewFit();
+  }
+  return 1;
 }
 
 var handleException = e => {
@@ -9825,6 +9963,11 @@ var wasmImports = {
   /** @export */ uew_vpx_open: _uew_vpx_open,
   /** @export */ uew_vpx_poll: _uew_vpx_poll,
   /** @export */ uew_vpx_take: _uew_vpx_take,
+  /** @export */ uew_webp_drop: _uew_webp_drop,
+  /** @export */ uew_webp_info: _uew_webp_info,
+  /** @export */ uew_webp_poll: _uew_webp_poll,
+  /** @export */ uew_webp_start: _uew_webp_start,
+  /** @export */ uew_webp_take: _uew_webp_take,
   /** @export */ uewg_begin_pass: _uewg_begin_pass,
   /** @export */ uewg_bindgroup_bin: _uewg_bindgroup_bin,
   /** @export */ uewg_bindgroup_create: _uewg_bindgroup_create,
@@ -9872,7 +10015,8 @@ var wasmImports = {
   /** @export */ web_canvas_w: _web_canvas_w,
   /** @export */ web_input_init: _web_input_init,
   /** @export */ web_next_event: _web_next_event,
-  /** @export */ web_trace_filter: _web_trace_filter
+  /** @export */ web_trace_filter: _web_trace_filter,
+  /** @export */ web_view_size: _web_view_size
 };
 
 // Argument name here must shadow the `wasmExports` global so
