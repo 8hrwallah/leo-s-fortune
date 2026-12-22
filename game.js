@@ -9270,10 +9270,13 @@ function _web_input_init() {
   };
   window.addEventListener("keydown", key(true));
   window.addEventListener("keyup", key(false));
-  const pos = e => {
-    const r = canvas.getBoundingClientRect();
-    return [ Math.round((e.clientX - r.left) * canvas.width / r.width), Math.round((e.clientY - r.top) * canvas.height / r.height) ];
+  // in the game's window coordinates: with uewFollowGameSize the canvas can hold the picture in another shape than the
+  // window (a 16:10 picture in a 16:9 fullscreen window), and the game maps the mouse by its window
+  const toWin = (cx, cy) => {
+    const r = canvas.getBoundingClientRect(), W = Module.uewWin;
+    return [ Math.round((cx - r.left) * (W ? W[0] : canvas.width) / r.width), Math.round((cy - r.top) * (W ? W[1] : canvas.height) / r.height) ];
   };
+  const pos = e => toWin(e.clientX, e.clientY);
   canvas.addEventListener("mousemove", e => {
     const [x, y] = pos(e);
     q.push([ 4, x, y, e.movementX | 0, e.movementY | 0 ]);
@@ -9286,10 +9289,7 @@ function _web_input_init() {
   window.addEventListener("mouseup", e => q.push([ 5, btn[e.button] ?? 0, 0, 0, 0 ]));
   // touch screens: one finger acts as the left mouse button (tap, drag and hold)
   let touchId = null, lastTX = 0, lastTY = 0;
-  const tpos = t => {
-    const r = canvas.getBoundingClientRect();
-    return [ Math.round((t.clientX - r.left) * canvas.width / r.width), Math.round((t.clientY - r.top) * canvas.height / r.height) ];
-  };
+  const tpos = t => toWin(t.clientX, t.clientY);
   canvas.addEventListener("touchstart", e => {
     e.preventDefault();
     if (touchId !== null) return;
@@ -9360,6 +9360,24 @@ function _web_next_event(out) {
   return 1;
 }
 
+function _web_shape() {
+  const c = Module.canvas, W = Module.uewWin, P = Module.uewPres;
+  if (!c || !W) return;
+  const [w, h] = P && Math.abs(P[0] / P[1] - W[0] / W[1]) > .01 ? P : W;
+  if (c.width !== w || c.height !== h) {
+    c.width = w;
+    c.height = h;
+    c.style.aspectRatio = `${w} / ${h}`;
+    if (Module.uewFit) Module.uewFit();
+  }
+}
+
+function _web_present_size(w, h) {
+  if (w < 64 || h < 64 || w > 8192 || h > 8192) return;
+  Module.uewPres = [ w, h ];
+  if (Module.uewFollowGameSize) _web_shape();
+}
+
 function _web_trace_filter() {
   const s = (typeof window !== "undefined" && window.uewTraceOnly) || "";
   return stringToNewUTF8(s ? "," + s + "," : "");
@@ -9369,12 +9387,8 @@ function _web_view_size(w, h) {
   const c = Module.canvas;
   if (!Module.uewFollowGameSize || !c || w < 64 || h < 64 || w > 8192 || h > 8192) return 0;
   if (!Module.uewScreen) Module.uewScreen = [ c.width, c.height ];
-  if (c.width !== w || c.height !== h) {
-    c.width = w;
-    c.height = h;
-    c.style.aspectRatio = `${w} / ${h}`;
-    if (Module.uewFit) Module.uewFit();
-  }
+  Module.uewWin = [ w, h ];
+  _web_shape();
   return 1;
 }
 
@@ -10015,6 +10029,7 @@ var wasmImports = {
   /** @export */ web_canvas_w: _web_canvas_w,
   /** @export */ web_input_init: _web_input_init,
   /** @export */ web_next_event: _web_next_event,
+  /** @export */ web_present_size: _web_present_size,
   /** @export */ web_trace_filter: _web_trace_filter,
   /** @export */ web_view_size: _web_view_size
 };
